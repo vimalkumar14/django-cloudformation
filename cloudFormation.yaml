@@ -1,0 +1,130 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Django App EC2 Deployment - Fixed & Stable Version
+
+Parameters:
+  LatestUbuntuAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id
+
+Resources:
+  DjangoInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      ImageId: !Ref LatestUbuntuAmiId
+      KeyName: my-ec2-key
+      SecurityGroupIds:
+        - !Ref DjangoSG
+
+      Tags:
+        - Key: Name
+          Value: DjangoEC2Instance
+
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -xe
+
+          exec > /var/log/user-data.log 2>&1
+
+          echo "Starting setup..."
+
+          # Update system
+          apt update -y
+          apt install -y python3-pip python3-venv git nginx
+
+          # Create app directory
+          mkdir -p /opt/django-app
+          cd /opt/django-app
+
+          # Clone repo
+          git clone https://github.com/vimalkumar14/django_todo.git
+          cd django_todo
+
+          # Setup venv
+          python3 -m venv venv
+          source venv/bin/activate
+
+          # Install dependencies
+          pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install gunicorn
+
+          # Fix Django settings
+          sed -i "s/ALLOWED_HOSTS = .*/ALLOWED_HOSTS = ['*']/" config/settings.py
+
+          echo "STATIC_ROOT = '/opt/django-app/django_todo/staticfiles'" >> config/settings.py
+
+          # Django setup
+          python manage.py migrate
+          python manage.py collectstatic --noinput
+
+          # Create systemd service
+          cat > /etc/systemd/system/django.service << 'EOF'
+          [Unit]
+          Description=Django App
+          After=network.target
+
+          [Service]
+          User=ubuntu
+          WorkingDirectory=/opt/django-app/django_todo
+          Environment="PATH=/opt/django-app/django_todo/venv/bin"
+          Environment="PYTHONPATH=/opt/django-app/django_todo"
+          ExecStart=/opt/django-app/django_todo/venv/bin/gunicorn config.wsgi:application --bind 127.0.0.1:8000
+          Restart=always
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+
+          # Start service
+          systemctl daemon-reload
+          systemctl enable django
+          systemctl start django
+
+          # Configure Nginx
+          cat > /etc/nginx/sites-available/django << 'EOF'
+          server {
+              listen 80;
+              server_name _;
+
+              location / {
+                  proxy_pass http://127.0.0.1:8000;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                  proxy_set_header X-Forwarded-Proto $scheme;
+              }
+
+              location /static/ {
+                  alias /opt/django-app/django_todo/staticfiles/;
+              }
+          }
+          EOF
+
+          ln -s /etc/nginx/sites-available/django /etc/nginx/sites-enabled/
+          rm -f /etc/nginx/sites-enabled/default
+
+          systemctl restart nginx
+          systemctl enable nginx
+
+          echo "Setup completed successfully!"
+
+  DjangoSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP, SSH
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+
+Outputs:
+  URL:
+    Value: !Sub "http://${DjangoInstance.PublicIp}"
